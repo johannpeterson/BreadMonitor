@@ -1,0 +1,163 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 910 640" width="910" height="640"
+     font-family="Helvetica, Arial, sans-serif" font-size="14">
+  <title>Heater driver: ESP32-S3 + IRLB8721 low-side switch, with buck converter and clamp diode</title>
+  <rect width="910" height="640" fill="#fff"/>
+  <g transform="translate(70 0)">
+
+  <g fill="none" stroke="#000" stroke-width="2" stroke-linejoin="round" stroke-linecap="round">
+    <!-- Heater current loop (thick = heavy wire):
+         V1+ -> F1 -> heater -> Q1 drain/source -> GND -> V1- -->
+    <g stroke-width="3.5">
+      <path d="M70 267 V70 H125 M185 70 H520 V150 M520 250 V320"/>
+      <path d="M520 426 V520 H70 V323"/>
+    </g>
+
+    <!-- Fuse F1 -->
+    <rect x="125" y="61" width="60" height="18"/>
+    <path d="M125 70 H185" stroke-width="1.5"/>
+
+    <!-- 12 V supply V1 -->
+    <circle cx="70" cy="295" r="28"/>
+    <path d="M70 274 V288 M63 281 H77" stroke-width="1.8"/>
+    <path d="M63 309 H77" stroke-width="1.8"/>
+
+    <!-- Buck converter -->
+    <rect x="130" y="160" width="160" height="102" rx="4"/>
+    <path d="M240 70 V160"/>               <!-- IN+  from +12 V (after fuse) -->
+    <path d="M130 240 H110 V520"/>         <!-- IN-  to GND -->
+    <path d="M180 262 V376"/>              <!-- OUT+ 5 V to ESP32 5V pin -->
+    <path d="M240 262 V376"/>              <!-- OUT- to ESP32 GND pin -->
+
+    <!-- Heater -->
+    <rect x="500" y="150" width="40" height="100"/>
+    <path d="M508 165 L532 180 L508 195 L532 210 L508 225 L532 240" stroke-width="1.2"/>
+
+    <!-- LED indicator branch: R2 + LED1 across the heater -->
+    <path d="M520 70 H700 V120"/>
+    <path d="M700 120 L707 125 L693 135 L707 145 L693 155 L707 165 L693 175 L707 185 L700 190"/>
+    <path d="M700 190 V225"/>
+    <path d="M684 225 H716 L700 255 Z"/>
+    <path d="M684 255 H716"/>
+    <path d="M700 255 V320 H520"/>
+    <path d="M720 236 L736 224 M730 224 H736 V230"/>
+    <path d="M722 248 L738 236 M732 236 H738 V242"/>
+
+    <!-- D1 clamp diode across the heater: cathode to +12 V, anode to drain -->
+    <path d="M610 70 V185"/>
+    <path d="M594 185 H626"/>
+    <path d="M594 215 H626 L610 185 Z"/>
+    <path d="M610 215 V320"/>
+
+    <!-- MOSFET Q1 (N-channel enhancement) -->
+    <circle cx="506" cy="400" r="44"/>
+    <path d="M520 320 V374 H500" stroke-width="3.5"/>
+    <path d="M500 366 V382 M500 392 V408 M500 418 V434" stroke-width="2.6"/>
+    <path d="M488 366 V434" stroke-width="2.6"/>
+    <path d="M500 400 H520 V426 M500 426 H520"/>
+
+    <!-- Gate drive: GPIO4 -> R1 -> gate -->
+    <path d="M270 426 H310"/>
+    <path d="M310 426 L315 419 L325 433 L335 419 L345 433 L355 419 L365 433 L370 426"/>
+    <path d="M370 426 H488"/>
+
+    <!-- R3 gate pull-down -->
+    <path d="M420 426 V445"/>
+    <path d="M420 445 L427 450 L413 458 L427 466 L413 474 L427 482 L413 490 L420 495"/>
+    <path d="M420 495 V520"/>
+
+    <!-- ESP32-S3 -->
+    <rect x="150" y="376" width="120" height="94" rx="4"/>
+    <path d="M210 470 V520"/>
+
+    <!-- Ground symbol -->
+    <path d="M300 520 V536 M282 536 H318 M289 543 H311 M296 550 H304"/>
+  </g>
+
+  <!-- MOSFET arrow (points into channel) -->
+  <path d="M502 400 L513 394.5 L513 405.5 Z" fill="#000"/>
+
+  <!-- Junction dots -->
+  <g fill="#000">
+    <circle cx="240" cy="70" r="4.5"/>
+    <circle cx="520" cy="70" r="4.5"/>
+    <circle cx="520" cy="320" r="4.5"/>
+    <circle cx="610" cy="70" r="4"/>
+    <circle cx="610" cy="320" r="4"/>
+    <circle cx="420" cy="426" r="4"/>
+    <circle cx="110" cy="520" r="4.5"/>
+    <circle cx="210" cy="520" r="4.5"/>
+    <circle cx="300" cy="520" r="4.5"/>
+    <circle cx="420" cy="520" r="4.5"/>
+  </g>
+
+  <!-- Labels -->
+  <g fill="#000">
+    <text x="62" y="62" text-anchor="end" font-weight="bold">+12 V</text>
+    <text x="155" y="52" text-anchor="middle" font-weight="bold">F1</text>
+    <text x="155" y="98" text-anchor="middle" font-size="12">fuse ≈ 1.25 × I heater</text>
+
+    <text x="34" y="290" text-anchor="end" font-weight="bold">V1</text>
+    <text x="34" y="308" text-anchor="end">12 V DC</text>
+    <text x="34" y="324" text-anchor="end">supply</text>
+
+    <!-- Buck converter -->
+    <text x="240" y="178" text-anchor="middle" font-size="12">IN+</text>
+    <text x="210" y="204" text-anchor="middle" font-weight="bold">BUCK CONVERTER</text>
+    <text x="210" y="221" text-anchor="middle">12 V → 5 V</text>
+    <text x="136" y="244" font-size="12">IN−</text>
+    <text x="180" y="256" text-anchor="middle" font-size="12">OUT+</text>
+    <text x="240" y="256" text-anchor="middle" font-size="12">OUT−</text>
+    <text x="300" y="186" font-size="12">LM2596 / MP1584</text>
+    <text x="300" y="202" font-size="12">set to 5.0 V</text>
+    <text x="300" y="218" font-size="12">before connecting</text>
+    <text x="188" y="330" font-size="12">+5 V</text>
+
+    <text x="632" y="196" font-weight="bold">D1</text>
+    <text x="632" y="214">1N5819</text>
+    <text x="632" y="230" font-size="12">clamp</text>
+
+    <text x="490" y="195" text-anchor="end" font-weight="bold">HEATER</text>
+    <text x="490" y="213" text-anchor="end">12 V element</text>
+
+    <text x="722" y="152" font-weight="bold">R2</text>
+    <text x="722" y="170">2.2 kΩ ¼ W</text>
+    <text x="750" y="250" font-weight="bold">LED1</text>
+    <text x="750" y="268" font-size="12">lit = heater on</text>
+
+    <text x="526" y="346" font-size="12">D</text>
+    <text x="526" y="470" font-size="12">S</text>
+    <text x="474" y="446" font-size="12" text-anchor="end">G</text>
+    <text x="562" y="396" font-weight="bold">Q1</text>
+    <text x="562" y="414">IRLB8721</text>
+    <text x="562" y="432" font-size="12">N-channel MOSFET</text>
+
+    <text x="340" y="406" text-anchor="middle" font-weight="bold">R1</text>
+    <text x="340" y="452" text-anchor="middle">220 Ω</text>
+    <text x="434" y="466" font-weight="bold">R3</text>
+    <text x="434" y="484">10 kΩ</text>
+    <text x="434" y="500" font-size="12">pull-down</text>
+
+    <!-- ESP32 -->
+    <text x="180" y="392" text-anchor="middle" font-size="12">5V</text>
+    <text x="240" y="392" text-anchor="middle" font-size="12">GND</text>
+    <text x="210" y="414" text-anchor="middle" font-weight="bold">ESP32-S3</text>
+    <text x="262" y="431" text-anchor="end" font-size="12">GPIO4</text>
+    <text x="210" y="463" text-anchor="middle" font-size="12">GND</text>
+
+    <text x="322" y="548" font-weight="bold">GND</text>
+    <text x="322" y="564" font-size="12">common: supply, buck, ESP32</text>
+  </g>
+
+  <!-- Notes -->
+  <g fill="#000" font-size="12">
+    <text x="570" y="500" font-weight="bold">Notes</text>
+    <text x="570" y="518">Thick lines carry heater current: heavy wire</text>
+    <text x="570" y="534">LED ≈ (12 − 2) V / 2.2 kΩ ≈ 4.5 mA</text>
+    <text x="570" y="550">R3 keeps Q1 off during ESP32 boot</text>
+    <text x="570" y="566">Q1 pins (front, legs down): G D S</text>
+    <text x="570" y="582">Buck IN− and OUT− are joined inside the</text>
+    <text x="570" y="598">module; unplug the buck before using USB</text>
+    <text x="570" y="614">D1 at the heater: stripe (cathode) to +12 V</text>
+  </g>
+  </g>
+</svg>
