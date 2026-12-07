@@ -37,6 +37,9 @@
 #include <Adafruit_Sensor.h>
 #include "Adafruit_BME680.h"
 #include "secrets.h"
+#ifndef PAGE_TITLE
+#define PAGE_TITLE "Bread Monitor"   // set PAGE_TITLE in secrets.h
+#endif
 
 const char *HOSTNAME = "bread";
 const unsigned long READ_INTERVAL_MS = 2000;     // sensor read / live display
@@ -93,7 +96,7 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Alison's Bread Monitor</title>
+<title>)rawliteral" PAGE_TITLE R"rawliteral(</title>
 <style>
   :root { color-scheme: light dark; }
   body { font-family: system-ui, sans-serif; margin: 0; padding: 2rem 1rem;
@@ -138,7 +141,7 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
 </style>
 </head>
 <body>
-<h1>Alison's Bread Monitor</h1>
+<h1>)rawliteral" PAGE_TITLE R"rawliteral(</h1>
 <div class="units" role="group" aria-label="Temperature unit">
   <button id="uc" type="button">&deg;C</button><button id="uf" type="button">&deg;F</button>
 </div>
