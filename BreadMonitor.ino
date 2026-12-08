@@ -1,4 +1,4 @@
-// ESP32-S3 web server showing BME680 temperature and humidity,
+// ESP32-S3 web server showing AM2315C (AHT20) temperature and humidity,
 // plus graphs of temperature and humidity over the past 24 hours,
 // and thermostat control of a 12 V heater through a MOSFET.
 // Open http://bread.local/ (or the IP printed on Serial) in a browser.
@@ -11,14 +11,16 @@
 // The heater's on/off setting and target temperature are saved in flash and
 // survive a reset.
 //
-// BME680 wiring (I2C):
-//   BME680 VCC/VIN -> ESP32 3V3
-//   BME680 GND     -> ESP32 GND
-//   BME680 SDA     -> ESP32 GPIO 8
-//   BME680 SCL     -> ESP32 GPIO 9
-//   BME680 SDO     -> GND for I2C address 0x76 (to 3V3 for 0x77, then change
-//                     the address in bme.begin() below)
-//   BME680 CS      -> 3V3 (selects I2C mode; many breakouts already pull it up)
+// AM2315C wiring (I2C, address 0x38, fixed):
+//   Red    (VDD) -> ESP32 3V3   (not 5V: SDA/SCL get pulled up to this supply)
+//   Black  (GND) -> ESP32 GND
+//   Yellow (SDA) -> ESP32 GPIO 8
+//   White  (SCL) -> ESP32 GPIO 9
+//   The AM2315C has no pull-up resistors of its own. Fit 4.7k from SDA to 3V3
+//   and from SCL to 3V3 unless something else on the bus already has them.
+//   A 10 uF capacitor across VDD/GND near the sensor is recommended in the
+//   AHT20 data sheet.
+// Needs the "Adafruit AHTX0" library (Library Manager).
 //
 // Heater wiring (see heater-driver.svg):
 //   ESP32 GPIO 4 -> 220 ohm -> IRLB8721 gate, 10k gate-to-GND pull-down
@@ -34,8 +36,7 @@
 #include <ESPmDNS.h>
 #include <Preferences.h>
 #include <Wire.h>
-#include <Adafruit_Sensor.h>
-#include "Adafruit_BME680.h"
+#include <Adafruit_AHTX0.h>
 #include "secrets.h"
 #ifndef PAGE_TITLE
 #define PAGE_TITLE "Bread Monitor"   // set PAGE_TITLE in secrets.h
@@ -56,14 +57,13 @@ const float OVERTEMP_C = 45.0;        // above this: heater locked off
 const unsigned long STALE_MS = 10000;                 // no good reading this long: heater off
 const unsigned long MAX_ON_MS = 60UL * 60UL * 1000UL; // continuous on-time limit: locked off
 
-Adafruit_BME680 bme(&Wire);
+Adafruit_AHTX0 aht;
 WebServer server(80);
 Preferences prefs;
 
 // Latest reading
 float temperatureC = NAN;
 float humidityPct = NAN;
-float pressureHpa = NAN;
 bool haveReading = false;
 unsigned long lastReadMs = 0;
 unsigned long lastGoodReadMs = 0;
@@ -489,8 +489,8 @@ void handleData() {
   int n;
   if (haveReading) {
     n = snprintf(json, sizeof(json),
-                 "{\"ok\":true,\"temperature\":%.2f,\"humidity\":%.2f,\"pressure\":%.2f,",
-                 temperatureC, humidityPct, pressureHpa);
+                 "{\"ok\":true,\"temperature\":%.2f,\"humidity\":%.2f,",
+                 temperatureC, humidityPct);
   } else {
     n = snprintf(json, sizeof(json), "{\"ok\":false,");
   }
@@ -564,13 +564,16 @@ void handleNotFound() {
 // ---------------------------------------------------------------- sensor
 
 void readSensor() {
-  if (!bme.performReading()) {
+  // getEvent() starts a measurement and waits for it (about 80 ms).
+  // A failed read leaves the old values; after STALE_MS the heater goes off.
+  sensors_event_t hum, temp;
+  if (!aht.getEvent(&hum, &temp) || isnan(temp.temperature) ||
+      isnan(hum.relative_humidity)) {
     Serial.println("Reading failed");
     return;
   }
-  temperatureC = bme.temperature;
-  humidityPct = bme.humidity;
-  pressureHpa = bme.pressure / 100.0;
+  temperatureC = temp.temperature;
+  humidityPct = hum.relative_humidity;
   haveReading = true;
   lastGoodReadMs = millis();
 
@@ -578,8 +581,8 @@ void readSensor() {
   humSum += humidityPct;
   sumCount++;
 
-  Serial.printf("Temp: %.2f °C  Humidity: %.1f %%  Pressure: %.1f hPa  Heater: %s\n",
-                temperatureC, humidityPct, pressureHpa, heaterState());
+  Serial.printf("Temp: %.2f °C  Humidity: %.1f %%  Heater: %s\n",
+                temperatureC, humidityPct, heaterState());
 }
 
 // Stores the averages of the readings taken since the last sample.
@@ -633,16 +636,11 @@ void setup() {
 
   Wire.begin(8, 9);  // SDA, SCL
 
-  if (!bme.begin(0x76)) {  // 0x77 if SDO is tied to 3V3
-    Serial.println("BME680 not found - check wiring and address");
+  delay(100);  // AHT20 needs 100 ms after power-up before it accepts commands
+  if (!aht.begin(&Wire)) {
+    Serial.println("AM2315C/AHT20 not found - check wiring and pull-ups");
     while (true) delay(1000);  // heater stays off
   }
-
-  bme.setTemperatureOversampling(BME680_OS_8X);
-  bme.setHumidityOversampling(BME680_OS_2X);
-  bme.setPressureOversampling(BME680_OS_4X);
-  bme.setIIRFilterSize(BME680_FILTER_SIZE_3);
-  bme.setGasHeater(0, 0);  // Keep the BME680's gas heater off
 
   connectWiFi();  // heater stays off until this completes
 
