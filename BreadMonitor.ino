@@ -16,8 +16,8 @@
 //   Black  (GND) -> ESP32 GND
 //   Yellow (SDA) -> ESP32 GPIO 8
 //   White  (SCL) -> ESP32 GPIO 9
-//   The AM2315C has no pull-up resistors of its own. Fit 4.7k from SDA to 3V3
-//   and from SCL to 3V3 unless something else on the bus already has them.
+//   The AM2315C has built-in pull-up resistors, so none are needed on the
+//   ESP32 side (extra 4.7k pull-ups are harmless).
 //   A 10 uF capacitor across VDD/GND near the sensor is recommended in the
 //   AHT20 data sheet.
 // Needs the "Adafruit AHTX0" library (Library Manager).
