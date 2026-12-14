@@ -1,15 +1,29 @@
 // ESP32-S3 web server showing AM2315C (AHT20) temperature and humidity,
 // plus graphs of temperature and humidity over the past 24 hours,
-// and thermostat control of a 12 V heater through a MOSFET.
+// and control of a 12 V heater through a MOSFET.
 // Open http://bread.local/ (or the IP printed on Serial) in a browser.
 //   /data     latest reading and heater status as JSON
-//   /history  24 h of one-minute averages as JSON (t, h in hundredths;
-//             q = percent of that minute the heater was on)
-//   /heater   POST enabled=0|1 and/or target=<deg C> to change the heater
+//   /history  24 h of one-minute averages as JSON (t, h in hundredths, null
+//             for a minute with no sensor reading; q = average heater power
+//             in that minute, percent)
+//   /heater   POST any of: enabled=0|1, target=<deg C>, mode=onoff|pid,
+//             kp, ki, kd (PID gains), period=<PWM period, s>, maxpwr=<%>
+//
+// Heater modes:
+//   onoff  Thermostat: full power below target, off above it (0.5 C hysteresis).
+//   pid    PID loop sets a power level 0..maxpwr %, applied by slow PWM
+//          (time-proportioning): the heater is on for power% of every period.
+//          The period (0.1-100 s) only sets how often it switches; the MOSFET
+//          doesn't mind fast switching, longer periods give more ripple.
+//          Gains: kp in % per C of error, ki in % per C per minute of error,
+//          kd in % per (C/min) of temperature rise.
+//          Tuning: start with ki = kd = 0 and raise kp until the temperature
+//          just starts to oscillate, then halve kp. Then add ki until it
+//          settles on the target. kd is rarely needed for a proofing box.
 //
 // History is kept in RAM, so it starts empty after every reset or power cycle.
-// The heater's on/off setting and target temperature are saved in flash and
-// survive a reset.
+// The heater settings (on/off, target, mode, gains, period, max power) are
+// saved in flash and survive a reset.
 //
 // AM2315C wiring (I2C, address 0x38, fixed):
 //   Red    (VDD) -> ESP32 3V3   (not 5V: SDA/SCL get pulled up to this supply)
@@ -28,7 +42,8 @@
 //
 // Safety: the heater is switched off if the sensor stops responding, and
 // locked off (until re-enabled from the web page) if the temperature passes
-// OVERTEMP_C or the heater runs continuously for longer than MAX_ON_MS.
+// OVERTEMP_C, or the heater runs for MAX_ON_MS (continuously in on/off mode,
+// at >= 95% of max power in PID mode) without the temperature rising 1 C.
 // These do not replace a thermal fuse/thermostat in series with the heater.
 
 #include <WiFi.h>
@@ -36,6 +51,8 @@
 #include <ESPmDNS.h>
 #include <Preferences.h>
 #include <Wire.h>
+#include <esp_timer.h>
+#include <driver/gpio.h>
 #include <Adafruit_AHTX0.h>
 #include "secrets.h"
 #ifndef PAGE_TITLE
@@ -52,10 +69,21 @@ const int HEATER_PIN = 4;
 const float TARGET_MIN_C = 15.0;      // allowed target range
 const float TARGET_MAX_C = 40.0;
 const float DEFAULT_TARGET_C = 27.0;  // about 80 F
-const float HYSTERESIS_C = 0.5;       // on below target - 0.25, off at target + 0.25
+const float HYSTERESIS_C = 0.5;       // on/off mode: on below target - 0.25, off at target + 0.25
 const float OVERTEMP_C = 45.0;        // above this: heater locked off
 const unsigned long STALE_MS = 10000;                 // no good reading this long: heater off
-const unsigned long MAX_ON_MS = 60UL * 60UL * 1000UL; // continuous on-time limit: locked off
+const unsigned long MAX_ON_MS = 60UL * 60UL * 1000UL; // full power this long without warming: locked off
+const float STALL_RISE_C = 1.0;       // ...where "warming" means rising this much
+
+// PWM (time-proportioning) and PID defaults; all adjustable from the web page
+const float PERIOD_MIN_S = 0.1, PERIOD_MAX_S = 100.0, DEFAULT_PERIOD_S = 10.0;
+const uint32_t MIN_PULSE_US = 1000;   // shorter on/off pulses are rounded away
+const float DEFAULT_KP = 20.0;        // % power per C below target
+const float DEFAULT_KI = 2.0;         // % per C per minute
+const float DEFAULT_KD = 0.0;         // % per (C/min)
+const float GAIN_MAX = 1000.0;
+const float DEFAULT_MAX_POWER = 100.0;
+const float D_FILTER = 0.3;           // smoothing of the measured slope for the D term
 
 Adafruit_AHTX0 aht;
 WebServer server(80);
@@ -69,21 +97,51 @@ unsigned long lastReadMs = 0;
 unsigned long lastGoodReadMs = 0;
 
 // Heater state
-bool heaterEnabled = false;          // thermostat switched on by the user
+enum HeaterMode : uint8_t { MODE_ONOFF = 0, MODE_PID = 1 };
+bool heaterEnabled = false;          // heater control switched on by the user
 float targetC = DEFAULT_TARGET_C;
-bool heaterOn = false;               // MOSFET currently driven on
+HeaterMode heaterMode = MODE_ONOFF;
+float kp = DEFAULT_KP, ki = DEFAULT_KI, kd = DEFAULT_KD;
+float periodS = DEFAULT_PERIOD_S;
+float maxPowerPct = DEFAULT_MAX_POWER;
+float dutyPct = 0;                   // power being applied, percent
+bool heaterOn = false;               // dutyPct > 0
 unsigned long heaterOnSinceMs = 0;
 const char *heaterFault = nullptr;   // set when a safety limit trips
+
+// PID state. iTerm is kept in % so changing ki doesn't make the output jump.
+float pTerm = 0, iTerm = 0, dTerm = 0;
+float pidSlope = 0;                  // filtered dT/dt, C per minute
+float pidLastTemp = NAN;
+unsigned long pidLastReadMs = 0;
+
+// "Full power but not warming" check
+bool stallTiming = false;
+unsigned long stallSinceMs = 0;
+float stallStartC = 0;
+
+// PWM: one periodic timer starts each period (pin on), a one-shot timer ends
+// the on-time. They run independently of loop(), which blocks during sensor
+// reads and web requests.
+esp_timer_handle_t pwmPeriodTimer, pwmOffTimer;
+volatile uint32_t pwmOnUs = 0;       // on-time per period
+volatile uint32_t pwmPeriodUs = DEFAULT_PERIOD_S * 1e6;
+portMUX_TYPE pwmMux = portMUX_INITIALIZER_UNLOCKED;
 
 // Running sums for the current one-minute average
 float tempSum = 0, humSum = 0;
 uint16_t sumCount = 0;
-uint16_t dutySamples = 0, dutyOn = 0;  // heater on-time within the minute
+uint16_t dutySamples = 0;              // heater power readings within the minute
+float dutySum = 0;
 unsigned long lastSampleMs = 0;
 
 // Ring buffer of one-minute averages. Temperature and humidity are stored in
-// hundredths, heater as percent on-time (5 bytes per sample, 1440 samples =
+// hundredths, heater as average percent power (5 bytes per sample, 1440 samples =
 // ~7 KB of RAM)
+// A minute with no good sensor reading is stored as a gap (sent as null), so
+// samples are always exactly one minute apart.
+const int16_t TEMP_GAP = INT16_MIN;
+const uint16_t HUM_GAP = UINT16_MAX;
 int16_t tempHistory[HISTORY_LEN];
 uint16_t humHistory[HISTORY_LEN];
 uint8_t heaterHistory[HISTORY_LEN];
@@ -138,6 +196,17 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
   .units button { font: inherit; font-size: 0.9rem; padding: 0.35rem 0.9rem; border: 0;
                   background: transparent; color: inherit; cursor: pointer; }
   .units button[aria-pressed="true"] { background: #8884; font-weight: 600; }
+  .heater select { font: inherit; padding: 0.2rem 0.4rem; border-radius: 6px; }
+  .tuning { margin-top: 1rem; max-width: 34rem; width: 100%; }
+  .tuning summary { cursor: pointer; text-align: center; opacity: 0.8; }
+  .tuning form { display: grid; grid-template-columns: auto 6rem auto; gap: 0.5rem 0.75rem;
+                 align-items: center; justify-content: center; margin-top: 0.75rem; }
+  .tuning input { font: inherit; width: 100%; box-sizing: border-box; }
+  .tuning .hint { font-size: 0.8rem; opacity: 0.65; }
+  .tuning button { grid-column: 1 / -1; justify-self: center; font: inherit;
+                   padding: 0.3rem 1.2rem; border-radius: 8px; border: 1px solid #8886;
+                   background: transparent; color: inherit; cursor: pointer; }
+  #pid { text-align: center; margin-top: 0.6rem; }
 </style>
 </head>
 <body>
@@ -155,12 +224,31 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
 </div>
 <div class="heater">
   <label><input type="checkbox" id="he"> Heater control on</label>
+  <label>Mode <select id="hm"><option value="onoff">On/off</option>
+    <option value="pid">PID</option></select></label>
   <div class="target"><span>Target</span>
     <button id="tm" type="button" aria-label="Lower target">&minus;</button>
     <span id="tv">--</span>
     <button id="tp" type="button" aria-label="Raise target">+</button>
   </div>
 </div>
+<details class="tuning">
+  <summary>PID tuning</summary>
+  <form id="tf">
+    <label for="kp">Kp</label><input id="kp" type="number" min="0" step="any">
+      <span class="hint">% power per &deg;C below target</span>
+    <label for="ki">Ki</label><input id="ki" type="number" min="0" step="any">
+      <span class="hint">% per &deg;C per minute</span>
+    <label for="kd">Kd</label><input id="kd" type="number" min="0" step="any">
+      <span class="hint">% per &deg;C/min of rise</span>
+    <label for="per">PWM period</label><input id="per" type="number" min="0.1" max="100" step="any">
+      <span class="hint">seconds (0.1&ndash;100)</span>
+    <label for="mp">Max power</label><input id="mp" type="number" min="0" max="100" step="any">
+      <span class="hint">%</span>
+    <button type="submit">Save</button>
+  </form>
+  <div class="readout" id="pid"></div>
+</details>
 <div class="fault" id="fault" hidden></div>
 <div id="status">Connecting&hellip;</div>
 
@@ -169,7 +257,7 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
   <svg id="tc" viewBox="0 0 600 220"></svg>
   <div class="legend"><span style="color:#e4572e">&#9135;&#9135; temperature</span>
     <span style="color:#e4572e">- - - target</span>
-    <span style="color:#f0a020">&#9632; heater on-time</span></div>
+    <span style="color:#f0a020">&#9632; heater power</span></div>
 </div>
 <div class="chart">
   <div class="chart-head"><h2>Humidity, last 24 h</h2><span class="readout" id="hr"></span></div>
@@ -226,7 +314,7 @@ function drawChart(svgId, readoutId, values, times, color, unit, lo, hi, step, o
 
   if (opts.under) opts.under(svg, xs, ys);
 
-  if (values.length === 0) {
+  if (!values.some(v => v !== null)) {
     svg.appendChild(el('text', { x: L + (W - L - R) / 2, y: T + (H - T - B) / 2,
                                  'text-anchor': 'middle' },
                        'No history yet - first point appears after one minute'));
@@ -236,8 +324,12 @@ function drawChart(svgId, readoutId, values, times, color, unit, lo, hi, step, o
 
   // Data line
   let path = '';
+  // Data line; null values (no sensor reading that minute) break the line
+  let pen = 'M';
   values.forEach((v, i) => {
-    path += (i ? 'L' : 'M') + xs(times[i]).toFixed(1) + ' ' + ys(v).toFixed(1);
+    if (v === null) { pen = 'M'; return; }
+    path += pen + xs(times[i]).toFixed(1) + ' ' + ys(v).toFixed(1);
+    pen = 'L';
   });
   svg.appendChild(el('path', { d: path, fill: 'none', stroke: color, 'stroke-width': 2,
                                'stroke-linejoin': 'round' }));
@@ -249,16 +341,19 @@ function drawChart(svgId, readoutId, values, times, color, unit, lo, hi, step, o
   svg.append(guide, marker);
 
   const fmt = t => new Date(t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  let last = values.length - 1;
+  while (values[last] === null) last--;
   const latest = () => readout.textContent =
-    'now ' + values[values.length - 1].toFixed(1) + ' ' + unit;
+    (last === values.length - 1 ? 'now ' : 'last ' + fmt(times[last]) + '  ') +
+    values[last].toFixed(1) + ' ' + unit;
   latest();
 
   svg.onpointermove = e => {
     const r = svg.getBoundingClientRect();
     const t = x0 + ((e.clientX - r.left) / r.width * W - L) / (W - L - R) * DAY;
-    let best = 0;
-    for (let i = 1; i < times.length; i++)
-      if (Math.abs(times[i] - t) < Math.abs(times[best] - t)) best = i;
+    let best = last;
+    for (let i = 0; i < times.length; i++)
+      if (values[i] !== null && Math.abs(times[i] - t) < Math.abs(times[best] - t)) best = i;
     const x = xs(times[best]), y = ys(values[best]);
     marker.setAttribute('cx', x); marker.setAttribute('cy', y);
     guide.setAttribute('x1', x); guide.setAttribute('x2', x);
@@ -322,6 +417,7 @@ async function postHeater(params) {
 // The choice is remembered in this browser.
 let useF = localStorage.getItem('tempUnit') === 'F';
 let lastNow = null, lastHistory = null, lastHistoryAt = 0;
+let tuningDirty = false;
 // Temperature graph spans 60-90 F (15.6-32.2 C).
 const TEMP_MIN_C = (60 - 32) * 5 / 9, TEMP_MAX_C = (90 - 32) * 5 / 9;
 const toUnit = c => useF ? c * 9 / 5 + 32 : c;
@@ -346,9 +442,20 @@ function renderNow() {
   }
   const ht = lastNow.heater;
   const [text, cls] = HEATER_STATES[ht.state] || [ht.state, ''];
-  $('hs').textContent = text;
+  const pidOn = ht.mode === 'pid' && ht.state === 'heating';
+  $('hs').textContent = pidOn ? text + ' ' + ht.duty.toFixed(0) + '%' : text;
   $('hs').className = 'value word ' + cls;
   $('he').checked = ht.enabled;
+  if (document.activeElement !== $('hm')) $('hm').value = ht.mode;
+  // Tuning fields: don't overwrite while the user is editing them
+  if (!tuningDirty) {
+    $('kp').value = ht.kp; $('ki').value = ht.ki; $('kd').value = ht.kd;
+    $('per').value = ht.period; $('mp').value = ht.maxpwr;
+  }
+  $('pid').textContent = ht.mode === 'pid' && ht.enabled
+    ? 'Power ' + ht.duty.toFixed(1) + '%  =  P ' + ht.p.toFixed(1) + ' + I ' + ht.i.toFixed(1) +
+      ' + D ' + ht.d.toFixed(1) + '  (limited to 0\u2013' + ht.maxpwr + '%)'
+    : 'Live P/I/D values appear here while PID mode is running.';
   $('tv').textContent = fmtTarget(ht.target);
   $('fault').hidden = !ht.fault;
   $('fault').textContent = ht.fault
@@ -378,7 +485,7 @@ function renderHistory() {
   const times = d.t.map((_, i) => newest - (n - 1 - i) * d.interval * 1000);
   const q = d.q || [];
 
-  drawChart('tc', 'tr', d.t.map(v => toUnit(v / 100)), times, '#e4572e', unitLabel(),
+  drawChart('tc', 'tr', d.t.map(v => v === null ? null : toUnit(v / 100)), times, '#e4572e', unitLabel(),
             toUnit(TEMP_MIN_C), toUnit(TEMP_MAX_C), useF ? 5 : 2, {
     under: (svg, xs, ys) => {
       // Heater on-time per minute, as a shaded strip along the bottom
@@ -398,9 +505,9 @@ function renderHistory() {
                                      'stroke-dasharray': '6 4', 'stroke-opacity': 0.7 }));
       }
     },
-    note: i => q[i] ? '  · heater ' + q[i] + '%' : '',
+    note: i => q[i] ? '  · heater ' + q[i] + '% power' : '',
   });
-  drawChart('hc', 'hr', d.h.map(v => v / 100), times, '#2e86de', '%', 0, 100, 20);
+  drawChart('hc', 'hr', d.h.map(v => v === null ? null : v / 100), times, '#2e86de', '%', 0, 100, 20);
 }
 
 function setUnit(f) {
@@ -414,6 +521,14 @@ function setUnit(f) {
 $('uc').onclick = () => setUnit(false);
 $('uf').onclick = () => setUnit(true);
 $('he').onchange = () => postHeater({ enabled: $('he').checked ? 1 : 0 });
+$('hm').onchange = () => postHeater({ mode: $('hm').value });
+$('tf').oninput = () => { tuningDirty = true; };
+$('tf').onsubmit = e => {
+  e.preventDefault();
+  tuningDirty = false;
+  postHeater({ kp: $('kp').value, ki: $('ki').value, kd: $('kd').value,
+               period: $('per').value, maxpwr: $('mp').value });
+};
 $('tm').onclick = () => nudgeTarget(-1);
 $('tp').onclick = () => nudgeTarget(1);
 setUnit(useF);
@@ -440,42 +555,152 @@ const char *heaterState() {
   return heaterOn ? "heating" : "holding";
 }
 
-void setHeater(bool on) {
-  if (on == heaterOn) return;
-  heaterOn = on;
-  digitalWrite(HEATER_PIN, on ? HIGH : LOW);
-  if (on) heaterOnSinceMs = millis();
-  Serial.println(on ? "Heater ON" : "Heater OFF");
+// -- PWM output
+
+// Timer callbacks run in the esp_timer task. gpio_set_level is a plain
+// register write, safe inside the critical section.
+void pwmOffCb(void *) {
+  gpio_set_level((gpio_num_t)HEATER_PIN, 0);
 }
+
+void pwmPeriodCb(void *) {
+  portENTER_CRITICAL(&pwmMux);
+  uint32_t on = pwmOnUs, per = pwmPeriodUs;
+  gpio_set_level((gpio_num_t)HEATER_PIN, on ? 1 : 0);
+  portEXIT_CRITICAL(&pwmMux);
+  if (on && on < per) {
+    esp_timer_stop(pwmOffTimer);  // normally already expired
+    esp_timer_start_once(pwmOffTimer, on);
+  }
+}
+
+// Starts a fresh period now (used when the heater turns on or the period changes).
+void pwmRestart() {
+  esp_timer_stop(pwmPeriodTimer);
+  esp_timer_stop(pwmOffTimer);
+  pwmPeriodCb(nullptr);
+  esp_timer_start_periodic(pwmPeriodTimer, pwmPeriodUs);
+}
+
+uint32_t onTimeUs(float pct, uint32_t per) {
+  uint32_t on = (uint32_t)(per * (pct / 100.0f) + 0.5f);
+  if (on < MIN_PULSE_US) return 0;
+  if (per - on < MIN_PULSE_US) return per;
+  return on;
+}
+
+// Sets the heater power. Lower power takes effect at the next period;
+// off and turning on from off take effect immediately.
+void setDuty(float pct) {
+  pct = constrain(pct, 0.0f, 100.0f);
+  uint32_t per = pwmPeriodUs;
+  uint32_t on = onTimeUs(pct, per);
+  portENTER_CRITICAL(&pwmMux);
+  bool wasOff = pwmOnUs == 0;
+  pwmOnUs = on;
+  if (!on) gpio_set_level((gpio_num_t)HEATER_PIN, 0);
+  portEXIT_CRITICAL(&pwmMux);
+  if (!on) esp_timer_stop(pwmOffTimer);
+  else if (wasOff) pwmRestart();
+
+  dutyPct = on * 100.0f / per;
+  bool nowOn = on > 0;
+  if (nowOn != heaterOn) {
+    heaterOn = nowOn;
+    if (nowOn) heaterOnSinceMs = millis();
+    Serial.println(nowOn ? "Heater ON" : "Heater OFF");
+  }
+}
+
+void setPeriod(float s) {
+  periodS = s;
+  portENTER_CRITICAL(&pwmMux);
+  pwmPeriodUs = (uint32_t)(s * 1e6f + 0.5f);
+  pwmOnUs = onTimeUs(dutyPct, pwmPeriodUs);
+  portEXIT_CRITICAL(&pwmMux);
+  pwmRestart();
+}
+
+// -- PID
+
+void pidReset() {
+  pTerm = iTerm = dTerm = 0;
+  pidSlope = 0;
+  pidLastTemp = NAN;
+}
+
+// Returns the power (0..maxPowerPct). The I and D terms only advance when a
+// new reading has arrived, so extra calls (e.g. after a settings change) just
+// recompute the output.
+float pidCompute() {
+  float e = targetC - temperatureC;
+  if (lastGoodReadMs != pidLastReadMs) {
+    if (!isnan(pidLastTemp)) {
+      float dtMin = (lastGoodReadMs - pidLastReadMs) / 60000.0f;
+      float slope = (temperatureC - pidLastTemp) / dtMin;
+      pidSlope += D_FILTER * (slope - pidSlope);
+      // Anti-windup: don't integrate further into saturation
+      float trial = iTerm + ki * e * dtMin;
+      float out = kp * e + trial - kd * pidSlope;
+      if (!((out > maxPowerPct && e > 0) || (out < 0 && e < 0))) iTerm = trial;
+    }
+    pidLastTemp = temperatureC;
+    pidLastReadMs = lastGoodReadMs;
+  }
+  iTerm = constrain(iTerm, 0.0f, maxPowerPct);
+  pTerm = kp * e;
+  dTerm = -kd * pidSlope;
+  return constrain(pTerm + iTerm + dTerm, 0.0f, maxPowerPct);
+}
+
+// -- control
 
 void tripFault(const char *reason) {
   heaterFault = reason;
   heaterEnabled = false;
   prefs.putBool("enabled", false);  // stay off after a reset too
-  setHeater(false);
+  setDuty(0);
+  pidReset();
+  stallTiming = false;
   Serial.printf("HEATER FAULT: %s\n", reason);
 }
 
-// Thermostat with hysteresis plus safety checks. Called after every sensor
-// read attempt and after every settings change.
-void updateHeater() {
-  if (!heaterFault) {
-    if (haveReading && temperatureC >= OVERTEMP_C) {
-      tripFault("temperature above safety limit");
-    } else if (heaterOn && millis() - heaterOnSinceMs >= MAX_ON_MS) {
-      tripFault("heater ran too long without reaching the target");
-    }
+void checkSafety() {
+  if (heaterFault) return;
+  if (haveReading && temperatureC >= OVERTEMP_C) {
+    tripFault("temperature above safety limit");
+    return;
   }
+  // Running flat out for MAX_ON_MS without the temperature rising
+  // STALL_RISE_C means the heater or the sensor isn't where it should be.
+  bool flatOut = heaterOn && sensorFresh() &&
+                 (heaterMode == MODE_ONOFF || dutyPct >= 0.95f * maxPowerPct);
+  if (!flatOut) {
+    stallTiming = false;
+  } else if (!stallTiming || temperatureC - stallStartC >= STALL_RISE_C) {
+    stallTiming = true;
+    stallSinceMs = millis();
+    stallStartC = temperatureC;
+  } else if (millis() - stallSinceMs >= MAX_ON_MS) {
+    tripFault("heater ran at full power for an hour without warming up");
+  }
+}
 
-  bool want = heaterOn;
+// Called after every sensor read attempt and after every settings change.
+void updateHeater() {
+  checkSafety();
   if (heaterFault || !heaterEnabled || !sensorFresh()) {
-    want = false;
-  } else if (temperatureC < targetC - HYSTERESIS_C / 2) {
-    want = true;
-  } else if (temperatureC >= targetC + HYSTERESIS_C / 2) {
-    want = false;
+    pidReset();
+    setDuty(0);
+    return;
   }
-  setHeater(want);
+  if (heaterMode == MODE_PID) {
+    setDuty(pidCompute());
+  } else {
+    pidReset();
+    if (temperatureC < targetC - HYSTERESIS_C / 2) setDuty(100);
+    else if (temperatureC >= targetC + HYSTERESIS_C / 2) setDuty(0);
+  }
 }
 
 // ---------------------------------------------------------------- web
@@ -485,7 +710,7 @@ void handleRoot() {
 }
 
 void handleData() {
-  char json[400];
+  char json[768];
   int n;
   if (haveReading) {
     n = snprintf(json, sizeof(json),
@@ -496,14 +721,30 @@ void handleData() {
   }
   snprintf(json + n, sizeof(json) - n,
            "\"heater\":{\"enabled\":%s,\"on\":%s,\"target\":%.2f,\"min\":%.1f,\"max\":%.1f,"
-           "\"state\":\"%s\",\"fault\":\"%s\"}}",
+           "\"state\":\"%s\",\"fault\":\"%s\",\"mode\":\"%s\",\"duty\":%.1f,"
+           "\"kp\":%g,\"ki\":%g,\"kd\":%g,\"period\":%g,\"maxpwr\":%g,"
+           "\"p\":%.1f,\"i\":%.1f,\"d\":%.1f}}",
            heaterEnabled ? "true" : "false", heaterOn ? "true" : "false", targetC,
-           TARGET_MIN_C, TARGET_MAX_C, heaterState(), heaterFault ? heaterFault : "");
+           TARGET_MIN_C, TARGET_MAX_C, heaterState(), heaterFault ? heaterFault : "",
+           heaterMode == MODE_PID ? "pid" : "onoff", dutyPct,
+           kp, ki, kd, periodS, maxPowerPct, pTerm, iTerm, dTerm);
   server.sendHeader("Cache-Control", "no-store");
   server.send(200, "application/json", json);
 }
 
-// POST /heater  enabled=0|1  target=<deg C>   (either or both)
+// Reads a numeric form field, clamps it, and saves it to flash under the
+// same name. Returns true if the value changed.
+bool floatArg(const char *name, float &var, float lo, float hi) {
+  if (!server.hasArg(name) || server.arg(name).length() == 0) return false;
+  float v = constrain(server.arg(name).toFloat(), lo, hi);
+  if (v == var) return false;
+  var = v;
+  prefs.putFloat(name, v);
+  return true;
+}
+
+// POST /heater  any of: enabled=0|1  target=<deg C>  mode=onoff|pid
+//               kp ki kd  period=<s>  maxpwr=<%>
 void handleHeater() {
   if (server.hasArg("enabled")) {
     bool en = server.arg("enabled") == "1";
@@ -513,13 +754,21 @@ void handleHeater() {
       prefs.putBool("enabled", en);
     }
   }
-  if (server.hasArg("target") && server.arg("target").length() > 0) {
-    float t = constrain(server.arg("target").toFloat(), TARGET_MIN_C, TARGET_MAX_C);
-    if (t != targetC) {
-      targetC = t;
-      prefs.putFloat("target", t);
+  floatArg("target", targetC, TARGET_MIN_C, TARGET_MAX_C);
+  if (server.hasArg("mode")) {
+    String m = server.arg("mode");
+    HeaterMode nm = m == "pid" ? MODE_PID : m == "onoff" ? MODE_ONOFF : heaterMode;
+    if (nm != heaterMode) {
+      heaterMode = nm;
+      prefs.putUChar("mode", nm);
+      pidReset();
     }
   }
+  floatArg("kp", kp, 0, GAIN_MAX);
+  floatArg("ki", ki, 0, GAIN_MAX);
+  floatArg("kd", kd, 0, GAIN_MAX);
+  floatArg("maxpwr", maxPowerPct, 0, 100);
+  if (floatArg("period", periodS, PERIOD_MIN_S, PERIOD_MAX_S)) setPeriod(periodS);
   updateHeater();
   handleData();
 }
@@ -543,8 +792,13 @@ void handleHistory() {
     for (size_t i = 0; i < historyCount; i++) {
       size_t idx = (historyHead + HISTORY_LEN - historyCount + i) % HISTORY_LEN;
       if (i) chunk += ',';
-      if (series == 0) chunk += String(tempHistory[idx]);
-      else if (series == 1) chunk += String(humHistory[idx]);
+      if (series == 0) {
+        if (tempHistory[idx] == TEMP_GAP) chunk += "null";
+        else chunk += String(tempHistory[idx]);
+      } else if (series == 1) {
+        if (humHistory[idx] == HUM_GAP) chunk += "null";
+        else chunk += String(humHistory[idx]);
+      }
       else chunk += String(heaterHistory[idx]);
       if (chunk.length() > 1000) {
         server.sendContent(chunk);
@@ -581,23 +835,31 @@ void readSensor() {
   humSum += humidityPct;
   sumCount++;
 
-  Serial.printf("Temp: %.2f °C  Humidity: %.1f %%  Heater: %s\n",
-                temperatureC, humidityPct, heaterState());
+  Serial.printf("Temp: %.2f °C  Humidity: %.1f %%  Heater: %s %.0f%%",
+                temperatureC, humidityPct, heaterState(), dutyPct);
+  if (heaterMode == MODE_PID && heaterEnabled)
+    Serial.printf("  (P %.1f + I %.1f + D %.1f)", pTerm, iTerm, dTerm);
+  Serial.println();
 }
 
-// Stores the averages of the readings taken since the last sample.
+// Stores the averages of the readings taken since the last sample. Called
+// exactly once a minute; with no good readings in the minute it stores a gap,
+// so the spacing (and the "age" reported by /history) stays correct.
 void storeSample() {
   if (sumCount > 0) {
     tempHistory[historyHead] = (int16_t)lroundf(tempSum / sumCount * 100.0f);
     humHistory[historyHead] = (uint16_t)lroundf(humSum / sumCount * 100.0f);
-    heaterHistory[historyHead] =
-        dutySamples ? (uint8_t)((dutyOn * 100UL + dutySamples / 2) / dutySamples) : 0;
-    historyHead = (historyHead + 1) % HISTORY_LEN;
-    if (historyCount < HISTORY_LEN) historyCount++;
+  } else {
+    tempHistory[historyHead] = TEMP_GAP;
+    humHistory[historyHead] = HUM_GAP;
   }
+  heaterHistory[historyHead] = dutySamples ? (uint8_t)lroundf(dutySum / dutySamples) : 0;
+  historyHead = (historyHead + 1) % HISTORY_LEN;
+  if (historyCount < HISTORY_LEN) historyCount++;
   tempSum = humSum = 0;
   sumCount = 0;
-  dutySamples = dutyOn = 0;
+  dutySamples = 0;
+  dutySum = 0;
 }
 
 void connectWiFi() {
@@ -632,7 +894,25 @@ void setup() {
   prefs.begin("heater", false);
   heaterEnabled = prefs.getBool("enabled", false);
   targetC = constrain(prefs.getFloat("target", DEFAULT_TARGET_C), TARGET_MIN_C, TARGET_MAX_C);
-  Serial.printf("Heater control %s, target %.1f °C\n", heaterEnabled ? "on" : "off", targetC);
+  heaterMode = prefs.getUChar("mode", MODE_ONOFF) == MODE_PID ? MODE_PID : MODE_ONOFF;
+  kp = constrain(prefs.getFloat("kp", DEFAULT_KP), 0.0f, GAIN_MAX);
+  ki = constrain(prefs.getFloat("ki", DEFAULT_KI), 0.0f, GAIN_MAX);
+  kd = constrain(prefs.getFloat("kd", DEFAULT_KD), 0.0f, GAIN_MAX);
+  maxPowerPct = constrain(prefs.getFloat("maxpwr", DEFAULT_MAX_POWER), 0.0f, 100.0f);
+  periodS = constrain(prefs.getFloat("period", DEFAULT_PERIOD_S), PERIOD_MIN_S, PERIOD_MAX_S);
+  Serial.printf("Heater control %s, target %.1f °C, mode %s\n", heaterEnabled ? "on" : "off",
+                targetC, heaterMode == MODE_PID ? "PID" : "on/off");
+  Serial.printf("PID kp %g ki %g kd %g, PWM period %g s, max power %g %%\n",
+                kp, ki, kd, periodS, maxPowerPct);
+
+  esp_timer_create_args_t ta = {};
+  ta.callback = pwmPeriodCb;
+  ta.name = "pwm_period";
+  esp_timer_create(&ta, &pwmPeriodTimer);
+  ta.callback = pwmOffCb;
+  ta.name = "pwm_off";
+  esp_timer_create(&ta, &pwmOffTimer);
+  setPeriod(periodS);  // starts the PWM timers with the heater off
 
   Wire.begin(8, 9);  // SDA, SCL
 
@@ -672,7 +952,7 @@ void loop() {
     readSensor();
     updateHeater();
     dutySamples++;
-    if (heaterOn) dutyOn++;
+    dutySum += dutyPct;
   }
   if (now - lastSampleMs >= SAMPLE_INTERVAL_MS) {
     lastSampleMs = now;
