@@ -44,6 +44,8 @@
 // locked off (until re-enabled from the web page) if the temperature passes
 // OVERTEMP_C, or the heater runs for MAX_ON_MS (continuously in on/off mode,
 // at >= 95% of max power in PID mode) without the temperature rising 1 C.
+// A separate timer also cuts the heater if these checks stop running for
+// CONTROL_TIMEOUT_MS (e.g. loop() hangs in a sensor read or web request).
 // These do not replace a thermal fuse/thermostat in series with the heater.
 
 #include <WiFi.h>
@@ -74,6 +76,8 @@ const float OVERTEMP_C = 45.0;        // above this: heater locked off
 const unsigned long STALE_MS = 10000;                 // no good reading this long: heater off
 const unsigned long MAX_ON_MS = 60UL * 60UL * 1000UL; // full power this long without warming: locked off
 const float STALL_RISE_C = 1.0;       // ...where "warming" means rising this much
+const uint32_t CONTROL_TIMEOUT_MS = 10000;            // updateHeater() not run this long: heater off
+const uint64_t WATCHDOG_INTERVAL_US = 1000000;        // how often that is checked
 
 // PWM (time-proportioning) and PID defaults; all adjustable from the web page
 const float PERIOD_MIN_S = 0.1, PERIOD_MAX_S = 100.0, DEFAULT_PERIOD_S = 10.0;
@@ -123,10 +127,14 @@ float stallStartC = 0;
 // PWM: one periodic timer starts each period (pin on), a one-shot timer ends
 // the on-time. They run independently of loop(), which blocks during sensor
 // reads and web requests.
-esp_timer_handle_t pwmPeriodTimer, pwmOffTimer;
+esp_timer_handle_t pwmPeriodTimer, pwmOffTimer, watchdogTimer;
 volatile uint32_t pwmOnUs = 0;       // on-time per period
 volatile uint32_t pwmPeriodUs = DEFAULT_PERIOD_S * 1e6;
 portMUX_TYPE pwmMux = portMUX_INITIALIZER_UNLOCKED;
+
+// Heater watchdog, also guarded by pwmMux
+volatile uint32_t lastControlMs = 0;  // when updateHeater() last ran
+volatile bool watchdogTripped = false;
 
 // Running sums for the current one-minute average
 float tempSum = 0, humSum = 0;
@@ -574,6 +582,19 @@ void pwmPeriodCb(void *) {
   }
 }
 
+// Cuts the heater if updateHeater() has stopped running. Without this the PWM
+// timers would keep applying the last power level while loop() is stuck.
+// Zeroing pwmOnUs keeps it off until updateHeater() runs again.
+void watchdogCb(void *) {
+  portENTER_CRITICAL(&pwmMux);
+  if (pwmOnUs && (uint32_t)millis() - lastControlMs >= CONTROL_TIMEOUT_MS) {
+    pwmOnUs = 0;
+    gpio_set_level((gpio_num_t)HEATER_PIN, 0);
+    watchdogTripped = true;
+  }
+  portEXIT_CRITICAL(&pwmMux);
+}
+
 // Starts a fresh period now (used when the heater turns on or the period changes).
 void pwmRestart() {
   esp_timer_stop(pwmPeriodTimer);
@@ -688,6 +709,18 @@ void checkSafety() {
 
 // Called after every sensor read attempt and after every settings change.
 void updateHeater() {
+  portENTER_CRITICAL(&pwmMux);
+  lastControlMs = millis();
+  bool tripped = watchdogTripped;
+  watchdogTripped = false;
+  portEXIT_CRITICAL(&pwmMux);
+  if (tripped) {
+    // The output is already off; bring dutyPct/heaterOn back in line with it
+    Serial.println("Heater was cut off: control loop stalled");
+    setDuty(0);
+    pidReset();
+    stallTiming = false;
+  }
   checkSafety();
   if (heaterFault || !heaterEnabled || !sensorFresh()) {
     pidReset();
@@ -912,6 +945,14 @@ void setup() {
   ta.callback = pwmOffCb;
   ta.name = "pwm_off";
   esp_timer_create(&ta, &pwmOffTimer);
+  ta.callback = watchdogCb;
+  ta.name = "heater_wdt";
+  // Without a working watchdog, stop here with the heater off
+  if (esp_timer_create(&ta, &watchdogTimer) != ESP_OK ||
+      esp_timer_start_periodic(watchdogTimer, WATCHDOG_INTERVAL_US) != ESP_OK) {
+    Serial.println("Could not start the heater watchdog");
+    while (true) delay(1000);
+  }
   setPeriod(periodS);  // starts the PWM timers with the heater off
 
   Wire.begin(8, 9);  // SDA, SCL
